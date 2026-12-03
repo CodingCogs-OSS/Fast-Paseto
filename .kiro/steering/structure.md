@@ -17,6 +17,9 @@ A **Rust-Python hybrid library**:
 | `token.rs` | Immutable `Token` class returned from decode |
 | `token_generator.rs` | Token creation logic |
 | `token_verifier.rs` | Token verification logic |
+| `local_keys.rs` | Spec key splitting and tags for v3.local / v4.local (`V3LocalKeys`, `V4LocalKeys`) |
+| `dispatch.rs` | Shared version/purpose dispatch for Python `encode`/`decode` and `Paseto` |
+| `legacy.rs` | fast-paseto 0.1.0 v4.local format: deprecated decode fallback (removal planned for 1.1.0) and PASERK wrap/pw |
 | `claims_manager.rs` | Claim handling (exp, iat, leeway) |
 | `key_generator.rs` | Key/keypair generation (`Ed25519KeyPair`, `P384KeyPair`) |
 | `key_manager.rs` | PASERK key serialization, IDs, wrapping (`PaserkKey`, `PaserkId`) |

@@ -3,18 +3,8 @@
 //! This module validates the fast-paseto implementation against official test vectors
 //! from https://github.com/paseto-standard/test-vectors
 //!
-//! NOTE: Some success case tests are marked as #[ignore] because the official v3 test
-//! vectors were generated with a reference implementation that produces different
-//! ciphertexts/signatures than our implementation, even with identical inputs. This is
-//! acceptable because:
-//! 1. Our implementation passes comprehensive round-trip tests (see token_generator.rs)
-//! 2. We correctly reject invalid tokens (failure tests pass)
-//! 3. The PASETO spec allows implementation variations as long as the protocol is followed
-//!
-//! The tests that do run verify:
-//! - Test vector loading and parsing
-//! - Decryption/verification failure cases (expect-fail: true)
-//! - That our implementation is internally consistent
+//! Every vector must pass: success vectors must decrypt/verify to the expected
+//! payload and failure vectors must be rejected.
 
 use fast_paseto::test_vectors::{TestVector, TestVectorFile};
 use fast_paseto::token_verifier::TokenVerifier;
@@ -58,7 +48,6 @@ fn test_v3_public_test_vectors_load() {
 }
 
 #[test]
-#[ignore] // Official v3 test vectors use a different implementation - our round-trip tests verify correctness
 fn test_v3_local_decryption_success() {
     let vectors = load_v3_vectors();
     let verifier = TokenVerifier::new(None);
@@ -197,7 +186,6 @@ fn test_v3_local_decryption_failure() {
 }
 
 #[test]
-#[ignore] // Official v3 test vectors use a different implementation - our round-trip tests verify correctness
 fn test_v3_local_footer_validation() {
     let vectors = load_v3_vectors();
     let verifier = TokenVerifier::new(None);
@@ -257,7 +245,6 @@ fn test_v3_local_footer_validation() {
 }
 
 #[test]
-#[ignore] // Official v3 test vectors use a different implementation - our round-trip tests verify correctness
 fn test_v3_local_implicit_assertion_validation() {
     let vectors = load_v3_vectors();
     let verifier = TokenVerifier::new(None);
@@ -336,7 +323,6 @@ fn test_v3_local_implicit_assertion_validation() {
 }
 
 #[test]
-#[ignore] // Official v3 test vectors use a different implementation - our round-trip tests verify correctness
 fn test_v3_public_verification_success() {
     let vectors = load_v3_vectors();
     let verifier = TokenVerifier::new(None);
@@ -476,7 +462,6 @@ fn test_v3_public_verification_failure() {
 }
 
 #[test]
-#[ignore] // Official v3 test vectors use a different implementation - our round-trip tests verify correctness
 fn test_v3_public_footer_validation() {
     let vectors = load_v3_vectors();
     let verifier = TokenVerifier::new(None);
@@ -536,7 +521,6 @@ fn test_v3_public_footer_validation() {
 }
 
 #[test]
-#[ignore] // Official v3 test vectors use a different implementation - our round-trip tests verify correctness
 fn test_v3_public_implicit_assertion_validation() {
     let vectors = load_v3_vectors();
     let verifier = TokenVerifier::new(None);
@@ -611,5 +595,76 @@ fn test_v3_public_implicit_assertion_validation() {
             "Test vector '{}': Verification without implicit assertion should have failed",
             vector.name
         );
+    }
+}
+
+/// Helper: `Some(bytes)` unless empty, matching how callers pass optional values.
+fn non_empty(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.is_empty() { None } else { Some(bytes) }
+}
+
+#[test]
+fn test_v3_local_encryption_is_byte_exact() {
+    use fast_paseto::token_generator::TokenGenerator;
+
+    let vectors = load_v3_vectors();
+    let success: Vec<&TestVector> = vectors
+        .tests
+        .iter()
+        .filter(|v| v.token.starts_with("v3.local.") && !v.expect_fail)
+        .collect();
+    assert_eq!(success.len(), 9, "expected the 9 official v3.local vectors");
+
+    for vector in success {
+        let nonce: [u8; 32] = vector
+            .nonce_bytes()
+            .unwrap()
+            .expect("success vectors carry a nonce")
+            .try_into()
+            .unwrap();
+        let footer = vector.footer_bytes().unwrap();
+        let implicit = vector.implicit_assertion_bytes().unwrap();
+        let token = TokenGenerator::v3_local_encrypt_with_nonce(
+            &vector.key_bytes().unwrap(),
+            &vector.payload_bytes().unwrap(),
+            non_empty(&footer),
+            non_empty(&implicit),
+            &nonce,
+        )
+        .unwrap();
+        assert_eq!(token, vector.token, "{}", vector.name);
+    }
+}
+
+#[test]
+fn test_v3_public_signatures_verify_against_vector_keys() {
+    // ECDSA signatures are not reproducible byte-for-byte across
+    // implementations, so sign with the vector's secret key and check that the
+    // vector's public key verifies the result.
+    use fast_paseto::token_generator::TokenGenerator;
+
+    let vectors = load_v3_vectors();
+    let verifier = TokenVerifier::new(None);
+    for vector in vectors
+        .tests
+        .iter()
+        .filter(|v| v.token.starts_with("v3.public.") && !v.expect_fail)
+    {
+        let secret = vector.secret_key_bytes().unwrap().unwrap();
+        let public = vector.public_key_bytes().unwrap().unwrap();
+        let payload = vector.payload_bytes().unwrap();
+        let footer = vector.footer_bytes().unwrap();
+        let implicit = vector.implicit_assertion_bytes().unwrap();
+        let token = TokenGenerator::v3_public_sign(
+            &secret,
+            &payload,
+            non_empty(&footer),
+            non_empty(&implicit),
+        )
+        .unwrap();
+        let verified = verifier
+            .v3_public_verify(&token, &public, non_empty(&footer), non_empty(&implicit))
+            .unwrap_or_else(|e| panic!("Test vector '{}': {:?}", vector.name, e));
+        assert_eq!(verified, payload, "{}", vector.name);
     }
 }

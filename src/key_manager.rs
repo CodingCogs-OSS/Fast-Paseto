@@ -45,8 +45,6 @@
 //! ```
 
 use crate::error::PasetoError;
-use crate::token_generator::TokenGenerator;
-use crate::token_verifier::TokenVerifier;
 use base64::prelude::*;
 use blake2::{Blake2b512, Digest};
 
@@ -101,16 +99,9 @@ impl KeyManager {
     /// assert!(wrapped.starts_with("k4.local-wrap.pie."));
     /// ```
     pub fn local_wrap(key: &[u8; 32], wrapping_key: &[u8; 32]) -> Result<String, PasetoError> {
-        use crate::token_generator::TokenGenerator;
-
         // Use v4.local encryption to wrap the key
         // The key bytes become the payload
-        let wrapped_token = TokenGenerator::v4_local_encrypt(
-            wrapping_key,
-            key,
-            None, // No footer
-            None, // No implicit assertion
-        )?;
+        let wrapped_token = crate::legacy::v4_local_encrypt(wrapping_key, key, b"", b"")?;
 
         // Extract the payload part (everything after "v4.local.")
         // Format: v4.local.{base64url_payload}
@@ -163,8 +154,6 @@ impl KeyManager {
         wrapped_key: &str,
         wrapping_key: &[u8; 32],
     ) -> Result<[u8; 32], PasetoError> {
-        use crate::token_verifier::TokenVerifier;
-
         // Parse PASERK local-wrap format: k4.local-wrap.pie.{base64url_payload}
         let parts: Vec<&str> = wrapped_key.split('.').collect();
 
@@ -199,13 +188,7 @@ impl KeyManager {
         let token = format!("v4.local.{}", parts[3]);
 
         // Use v4.local decryption to unwrap the key
-        let verifier = TokenVerifier::new(None);
-        let key_bytes = verifier.v4_local_decrypt(
-            &token,
-            wrapping_key,
-            None, // No footer
-            None, // No implicit assertion
-        )?;
+        let key_bytes = crate::legacy::v4_local_decrypt(&token, wrapping_key, b"", b"")?;
 
         // Validate key length
         if key_bytes.len() != 32 {
@@ -258,12 +241,7 @@ impl KeyManager {
     ) -> Result<String, PasetoError> {
         // Use v4.local encryption to wrap the secret key
         // The secret key bytes become the payload
-        let wrapped_token = TokenGenerator::v4_local_encrypt(
-            wrapping_key,
-            secret_key,
-            None, // No footer
-            None, // No implicit assertion
-        )?;
+        let wrapped_token = crate::legacy::v4_local_encrypt(wrapping_key, secret_key, b"", b"")?;
 
         // Extract the payload part (everything after "v4.local.")
         // Format: v4.local.{base64url_payload}
@@ -350,13 +328,7 @@ impl KeyManager {
         let token = format!("v4.local.{}", parts[3]);
 
         // Use v4.local decryption to unwrap the key
-        let verifier = TokenVerifier::new(None);
-        let key_bytes = verifier.v4_local_decrypt(
-            &token,
-            wrapping_key,
-            None, // No footer
-            None, // No implicit assertion
-        )?;
+        let key_bytes = crate::legacy::v4_local_decrypt(&token, wrapping_key, b"", b"")?;
 
         // Validate key length
         if key_bytes.len() != 64 {
@@ -424,12 +396,7 @@ impl KeyManager {
             .map_err(|e| PasetoError::CryptoError(format!("Argon2 error: {}", e)))?;
 
         // Encrypt the key using v4.local encryption
-        let wrapped_token = TokenGenerator::v4_local_encrypt(
-            &derived_key,
-            key,
-            None, // No footer
-            None, // No implicit assertion
-        )?;
+        let wrapped_token = crate::legacy::v4_local_encrypt(&derived_key, key, b"", b"")?;
 
         // Extract payload from token (after "v4.local.")
         let parts: Vec<&str> = wrapped_token.split('.').collect();
@@ -540,13 +507,7 @@ impl KeyManager {
             BASE64_URL_SAFE_NO_PAD.encode(encrypted_payload)
         );
 
-        let verifier = TokenVerifier::new(None);
-        let key_bytes = verifier.v4_local_decrypt(
-            &token,
-            &derived_key,
-            None, // No footer
-            None, // No implicit assertion
-        )?;
+        let key_bytes = crate::legacy::v4_local_decrypt(&token, &derived_key, b"", b"")?;
 
         if key_bytes.len() != 32 {
             return Err(PasetoError::InvalidPaserkFormat(format!(
@@ -613,12 +574,7 @@ impl KeyManager {
             .map_err(|e| PasetoError::CryptoError(format!("Argon2 error: {}", e)))?;
 
         // Encrypt the secret key using v4.local encryption
-        let wrapped_token = TokenGenerator::v4_local_encrypt(
-            &derived_key,
-            secret_key,
-            None, // No footer
-            None, // No implicit assertion
-        )?;
+        let wrapped_token = crate::legacy::v4_local_encrypt(&derived_key, secret_key, b"", b"")?;
 
         // Extract payload from token (after "v4.local.")
         let parts: Vec<&str> = wrapped_token.split('.').collect();
@@ -729,13 +685,7 @@ impl KeyManager {
             BASE64_URL_SAFE_NO_PAD.encode(encrypted_payload)
         );
 
-        let verifier = TokenVerifier::new(None);
-        let key_bytes = verifier.v4_local_decrypt(
-            &token,
-            &derived_key,
-            None, // No footer
-            None, // No implicit assertion
-        )?;
+        let key_bytes = crate::legacy::v4_local_decrypt(&token, &derived_key, b"", b"")?;
 
         if key_bytes.len() != 64 {
             return Err(PasetoError::InvalidPaserkFormat(format!(

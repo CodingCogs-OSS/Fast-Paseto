@@ -7,7 +7,8 @@
 //!
 //! # Features
 //!
-//! - **v4.local**: XChaCha20-Poly1305 encryption for confidential data
+//! - **v4.local**: XChaCha20 + BLAKE2b-MAC encryption for confidential data
+//! - **v3.local / v3.public**: AES-256-CTR + HMAC-SHA384 and ECDSA P-384 (NIST algorithms)
 //! - **v4.public**: Ed25519 signatures for verifiable, non-confidential data
 //! - **PASERK**: Key serialization and wrapping (local, secret, public, wrap, pw)
 //! - **Automatic claim management**: Optional exp (expiration) and iat (issued-at) injection
@@ -70,10 +71,13 @@ use pyo3::prelude::*;
 
 pub mod bindings;
 pub mod claims_manager;
+mod dispatch;
 pub mod error;
 pub mod exceptions;
 pub mod key_generator;
 pub mod key_manager;
+pub mod legacy;
+mod local_keys;
 pub mod pae;
 pub mod paseto;
 pub mod payload;

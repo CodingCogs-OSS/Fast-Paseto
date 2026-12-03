@@ -10,7 +10,6 @@ use pyo3::types::{PyAny, PyBytes, PyDict, PyString};
 use crate::key_generator::KeyGenerator;
 use crate::key_manager::{KeyManager, PaserkKey};
 use crate::token::Token;
-use crate::token_generator::TokenGenerator;
 use crate::token_verifier::TokenVerifier;
 use crate::version::{Purpose, Version};
 use crate::{PasetoKeyError, PasetoValidationError};
@@ -34,15 +33,22 @@ pub fn generate_symmetric_key(py: Python<'_>) -> PyResult<Py<PyBytes>> {
     Ok(PyBytes::new(py, &key).into())
 }
 
-/// Generate an Ed25519 key pair for public tokens
+/// Generate a key pair for public tokens
 ///
-/// Generates a cryptographically secure Ed25519 key pair suitable for
-/// v4.public PASETO tokens using Ed25519 signatures.
+/// Generates a cryptographically secure key pair for the given PASETO
+/// version's public purpose.
+///
+/// Args:
+///     version: PASETO version - "v2", "v3", or "v4". Default: "v4"
 ///
 /// Returns:
 ///     tuple[bytes, bytes]: A tuple of (secret_key, public_key) where:
-///         - secret_key is 64 bytes (used for signing)
-///         - public_key is 32 bytes (used for verification)
+///         - v2/v4 (Ed25519): secret_key is 64 bytes, public_key is 32 bytes
+///         - v3 (ECDSA P-384): secret_key is 48 bytes, public_key is the
+///           49-byte compressed point
+///
+/// Raises:
+///     PasetoValidationError: If the version is not supported
 ///
 /// Example:
 ///     >>> import fast_paseto
@@ -51,12 +57,27 @@ pub fn generate_symmetric_key(py: Python<'_>) -> PyResult<Py<PyBytes>> {
 ///     64
 ///     >>> len(public_key)
 ///     32
+///     >>> secret_key, public_key = fast_paseto.generate_keypair("v3")
+///     >>> len(secret_key), len(public_key)
+///     (48, 49)
 #[pyfunction]
-pub fn generate_keypair(py: Python<'_>) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
-    let keypair = KeyGenerator::generate_ed25519_keypair();
-    let secret_bytes = PyBytes::new(py, &keypair.secret_key).into();
-    let public_bytes = PyBytes::new(py, &keypair.public_key).into();
-    Ok((secret_bytes, public_bytes))
+#[pyo3(signature = (version="v4"))]
+pub fn generate_keypair(py: Python<'_>, version: &str) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
+    let version_enum: Version = version.parse()?;
+    let (secret, public): (Vec<u8>, Vec<u8>) = match version_enum {
+        Version::V2 | Version::V4 => {
+            let keypair = KeyGenerator::generate_ed25519_keypair();
+            (keypair.secret_key.to_vec(), keypair.public_key.to_vec())
+        }
+        Version::V3 => {
+            let keypair = KeyGenerator::generate_p384_keypair();
+            (keypair.secret_key.to_vec(), keypair.public_key.to_vec())
+        }
+    };
+    Ok((
+        PyBytes::new(py, &secret).into(),
+        PyBytes::new(py, &public).into(),
+    ))
 }
 
 /// Encode a PASETO token
@@ -186,78 +207,14 @@ pub fn encode(
     };
 
     // Generate token based on version and purpose
-    let token = match (version_enum, purpose_enum) {
-        (Version::V4, Purpose::Local) => {
-            // v4.local requires 32-byte key
-            if key_bytes.len() != 32 {
-                return Err(PasetoKeyError::new_err(format!(
-                    "Invalid key length for v4.local: expected 32 bytes, got {}",
-                    key_bytes.len()
-                )));
-            }
-            let key_array: [u8; 32] = key_bytes
-                .try_into()
-                .map_err(|_| PasetoKeyError::new_err("Failed to convert key to array"))?;
-            TokenGenerator::v4_local_encrypt(
-                &key_array,
-                &payload_bytes,
-                footer_bytes.as_deref(),
-                implicit_assertion,
-            )?
-        }
-        (Version::V4, Purpose::Public) => {
-            // v4.public requires 64-byte secret key
-            if key_bytes.len() != 64 {
-                return Err(PasetoKeyError::new_err(format!(
-                    "Invalid key length for v4.public: expected 64 bytes, got {}",
-                    key_bytes.len()
-                )));
-            }
-            let key_array: [u8; 64] = key_bytes
-                .try_into()
-                .map_err(|_| PasetoKeyError::new_err("Failed to convert key to array"))?;
-            TokenGenerator::v4_public_sign(
-                &key_array,
-                &payload_bytes,
-                footer_bytes.as_deref(),
-                implicit_assertion,
-            )?
-        }
-        (Version::V2, Purpose::Local) => {
-            // v2.local requires 32-byte key
-            if key_bytes.len() != 32 {
-                return Err(PasetoKeyError::new_err(format!(
-                    "Invalid key length for v2.local: expected 32 bytes, got {}",
-                    key_bytes.len()
-                )));
-            }
-            let key_array: [u8; 32] = key_bytes
-                .try_into()
-                .map_err(|_| PasetoKeyError::new_err("Failed to convert key to array"))?;
-            // v2 does not support implicit assertions
-            TokenGenerator::v2_local_encrypt(&key_array, &payload_bytes, footer_bytes.as_deref())?
-        }
-        (Version::V2, Purpose::Public) => {
-            // v2.public requires 64-byte secret key
-            if key_bytes.len() != 64 {
-                return Err(PasetoKeyError::new_err(format!(
-                    "Invalid key length for v2.public: expected 64 bytes, got {}",
-                    key_bytes.len()
-                )));
-            }
-            let key_array: [u8; 64] = key_bytes
-                .try_into()
-                .map_err(|_| PasetoKeyError::new_err("Failed to convert key to array"))?;
-            // v2 does not support implicit assertions
-            TokenGenerator::v2_public_sign(&key_array, &payload_bytes, footer_bytes.as_deref())?
-        }
-        _ => {
-            return Err(PasetoValidationError::new_err(format!(
-                "Unsupported version/purpose combination: {}/{}",
-                version, purpose
-            )));
-        }
-    };
+    let token = crate::dispatch::encode_token(
+        version_enum,
+        purpose_enum,
+        &key_bytes,
+        &payload_bytes,
+        footer_bytes.as_deref(),
+        implicit_assertion,
+    )?;
 
     Ok(token)
 }
@@ -395,78 +352,16 @@ pub fn decode(
     let verifier = TokenVerifier::new(Some(leeway));
 
     // Decode token based on version and purpose
-    let payload_bytes = match (version_enum, purpose_enum) {
-        (Version::V4, Purpose::Local) => {
-            // v4.local requires 32-byte key
-            if key_bytes.len() != 32 {
-                return Err(PasetoKeyError::new_err(format!(
-                    "Invalid key length for v4.local: expected 32 bytes, got {}",
-                    key_bytes.len()
-                )));
-            }
-            let key_array: [u8; 32] = key_bytes
-                .try_into()
-                .map_err(|_| PasetoKeyError::new_err("Failed to convert key to array"))?;
-            verifier.v4_local_decrypt(
-                token,
-                &key_array,
-                footer_bytes.as_deref(),
-                implicit_assertion,
-            )?
-        }
-        (Version::V4, Purpose::Public) => {
-            // v4.public requires 32-byte public key
-            if key_bytes.len() != 32 {
-                return Err(PasetoKeyError::new_err(format!(
-                    "Invalid key length for v4.public: expected 32 bytes, got {}",
-                    key_bytes.len()
-                )));
-            }
-            let key_array: [u8; 32] = key_bytes
-                .try_into()
-                .map_err(|_| PasetoKeyError::new_err("Failed to convert key to array"))?;
-            verifier.v4_public_verify(
-                token,
-                &key_array,
-                footer_bytes.as_deref(),
-                implicit_assertion,
-            )?
-        }
-        (Version::V2, Purpose::Local) => {
-            // v2.local requires 32-byte key
-            if key_bytes.len() != 32 {
-                return Err(PasetoKeyError::new_err(format!(
-                    "Invalid key length for v2.local: expected 32 bytes, got {}",
-                    key_bytes.len()
-                )));
-            }
-            let key_array: [u8; 32] = key_bytes
-                .try_into()
-                .map_err(|_| PasetoKeyError::new_err("Failed to convert key to array"))?;
-            // v2 does not support implicit assertions
-            verifier.v2_local_decrypt(token, &key_array, footer_bytes.as_deref())?
-        }
-        (Version::V2, Purpose::Public) => {
-            // v2.public requires 32-byte public key
-            if key_bytes.len() != 32 {
-                return Err(PasetoKeyError::new_err(format!(
-                    "Invalid key length for v2.public: expected 32 bytes, got {}",
-                    key_bytes.len()
-                )));
-            }
-            let key_array: [u8; 32] = key_bytes
-                .try_into()
-                .map_err(|_| PasetoKeyError::new_err("Failed to convert key to array"))?;
-            // v2 does not support implicit assertions
-            verifier.v2_public_verify(token, &key_array, footer_bytes.as_deref())?
-        }
-        _ => {
-            return Err(PasetoValidationError::new_err(format!(
-                "Unsupported version/purpose combination: {}/{}",
-                version, purpose
-            )));
-        }
-    };
+    let payload_bytes = crate::dispatch::decode_token(
+        py,
+        &verifier,
+        version_enum,
+        purpose_enum,
+        &key_bytes,
+        token,
+        footer_bytes.as_deref(),
+        implicit_assertion,
+    )?;
 
     // Deserialize payload using the deserializer
     // First convert bytes to appropriate input for loads

@@ -236,12 +236,7 @@ fn prop_v2_public_verification_success() {
 
 /// Feature: official-test-vectors, Property 2: Test Vector Decryption Success (v3.local)
 /// **Validates: Requirements 7.1**
-///
-/// NOTE: v3.local tests are marked as ignored because the official test vectors
-/// were generated with a reference implementation that produces different ciphertexts.
-/// Our implementation passes round-trip tests which validate correctness.
 #[test]
-#[ignore]
 fn prop_v3_local_decryption_success() {
     let vectors = load_vectors("v3");
     let verifier = TokenVerifier::new(None);
@@ -359,12 +354,7 @@ fn prop_v3_local_decryption_success() {
 
 /// Feature: official-test-vectors, Property 2: Test Vector Decryption Success (v3.public)
 /// **Validates: Requirements 8.1**
-///
-/// NOTE: v3.public tests are marked as ignored because the official test vectors
-/// were generated with a reference implementation that produces different signatures.
-/// Our implementation passes round-trip tests which validate correctness.
 #[test]
-#[ignore]
 fn prop_v3_public_verification_success() {
     let vectors = load_vectors("v3");
     let verifier = TokenVerifier::new(None);
@@ -493,14 +483,7 @@ fn prop_v3_public_verification_success() {
 
 /// Feature: official-test-vectors, Property 2: Test Vector Decryption Success (v4.local)
 /// **Validates: Requirements 3.1**
-///
-/// NOTE: v4.local tests are marked as ignored because the official test vectors
-/// were generated with a reference implementation that produces different ciphertexts.
-/// Our implementation passes comprehensive round-trip tests which validate correctness.
-/// The MAC verification fails when decrypting official test vectors, suggesting a
-/// difference in key derivation or encryption algorithm implementation.
 #[test]
-#[ignore]
 fn prop_v4_local_decryption_success() {
     let vectors = load_vectors("v4");
     let verifier = TokenVerifier::new(None);
@@ -1444,11 +1427,10 @@ fn prop_v2_local_footer_validation() {
 
         let result_correct = verifier.v2_local_decrypt(&vector.token, &key, Some(&footer));
 
-        if result_correct.is_err() {
+        if let Err(err) = &result_correct {
             println!(
                 "Test vector '{}': Decryption with correct footer failed: {:?}",
-                vector.name,
-                result_correct.unwrap_err()
+                vector.name, err
             );
             failed += 1;
             continue;
@@ -1545,11 +1527,10 @@ fn prop_v2_public_footer_validation() {
 
         let result_correct = verifier.v2_public_verify(&vector.token, &public_key, Some(&footer));
 
-        if result_correct.is_err() {
+        if let Err(err) = &result_correct {
             println!(
                 "Test vector '{}': Verification with correct footer failed: {:?}",
-                vector.name,
-                result_correct.unwrap_err()
+                vector.name, err
             );
             failed += 1;
             continue;
@@ -1594,12 +1575,7 @@ fn prop_v2_public_footer_validation() {
 ///
 /// For any test vector with a non-empty footer, decryption SHALL fail if a
 /// different footer is provided.
-///
-/// NOTE: v3.local tests are marked as ignored because the official test vectors
-/// were generated with a reference implementation that produces different ciphertexts.
-/// Our implementation passes round-trip tests which validate correctness.
 #[test]
-#[ignore]
 fn prop_v3_local_footer_validation() {
     let vectors = load_vectors("v3");
     let verifier = TokenVerifier::new(None);
@@ -1665,11 +1641,10 @@ fn prop_v3_local_footer_validation() {
             },
         );
 
-        if result_correct.is_err() {
+        if let Err(err) = &result_correct {
             println!(
                 "Test vector '{}': Decryption with correct footer failed: {:?}",
-                vector.name,
-                result_correct.unwrap_err()
+                vector.name, err
             );
             failed += 1;
             continue;
@@ -1722,12 +1697,7 @@ fn prop_v3_local_footer_validation() {
 ///
 /// For any test vector with a non-empty footer, verification SHALL fail if a
 /// different footer is provided.
-///
-/// NOTE: v3.public tests are marked as ignored because the official test vectors
-/// were generated with a reference implementation that produces different signatures.
-/// Our implementation passes round-trip tests which validate correctness.
 #[test]
-#[ignore]
 fn prop_v3_public_footer_validation() {
     let vectors = load_vectors("v3");
     let verifier = TokenVerifier::new(None);
@@ -1801,11 +1771,10 @@ fn prop_v3_public_footer_validation() {
             },
         );
 
-        if result_correct.is_err() {
+        if let Err(err) = &result_correct {
             println!(
                 "Test vector '{}': Verification with correct footer failed: {:?}",
-                vector.name,
-                result_correct.unwrap_err()
+                vector.name, err
             );
             failed += 1;
             continue;
@@ -1858,14 +1827,7 @@ fn prop_v3_public_footer_validation() {
 ///
 /// For any test vector with a non-empty footer, decryption SHALL fail if a
 /// different footer is provided.
-///
-/// NOTE: v4.local tests are marked as ignored because the official test vectors
-/// were generated with a reference implementation that produces different ciphertexts.
-/// Our implementation passes comprehensive round-trip tests which validate correctness.
-/// The MAC verification fails when decrypting official test vectors, suggesting a
-/// difference in key derivation or encryption algorithm implementation.
 #[test]
-#[ignore]
 fn prop_v4_local_footer_validation() {
     let vectors = load_vectors("v4");
     let verifier = TokenVerifier::new(None);
@@ -1931,11 +1893,10 @@ fn prop_v4_local_footer_validation() {
             },
         );
 
-        if result_correct.is_err() {
+        if let Err(err) = &result_correct {
             println!(
                 "Test vector '{}': Decryption with correct footer failed: {:?}",
-                vector.name,
-                result_correct.unwrap_err()
+                vector.name, err
             );
             failed += 1;
             continue;
@@ -2062,11 +2023,10 @@ fn prop_v4_public_footer_validation() {
             },
         );
 
-        if result_correct.is_err() {
+        if let Err(err) = &result_correct {
             println!(
                 "Test vector '{}': Verification with correct footer failed: {:?}",
-                vector.name,
-                result_correct.unwrap_err()
+                vector.name, err
             );
             failed += 1;
             continue;
@@ -2123,12 +2083,7 @@ fn prop_v4_public_footer_validation() {
 ///
 /// For any test vector with a non-empty implicit assertion (v3/v4 only), decryption
 /// SHALL fail if a different implicit assertion is provided.
-///
-/// NOTE: v3.local tests are marked as ignored because the official test vectors
-/// were generated with a reference implementation that produces different ciphertexts.
-/// Our implementation passes round-trip tests which validate correctness.
 #[test]
-#[ignore]
 fn prop_v3_local_implicit_assertion_validation() {
     let vectors = load_vectors("v3");
     let verifier = TokenVerifier::new(None);
@@ -2196,11 +2151,10 @@ fn prop_v3_local_implicit_assertion_validation() {
             Some(&implicit_assertion),
         );
 
-        if result_correct.is_err() {
+        if let Err(err) = &result_correct {
             println!(
                 "Test vector '{}': Decryption with correct implicit assertion failed: {:?}",
-                vector.name,
-                result_correct.unwrap_err()
+                vector.name, err
             );
             failed += 1;
             continue;
@@ -2253,12 +2207,7 @@ fn prop_v3_local_implicit_assertion_validation() {
 ///
 /// For any test vector with a non-empty implicit assertion (v3/v4 only), verification
 /// SHALL fail if a different implicit assertion is provided.
-///
-/// NOTE: v3.public tests are marked as ignored because the official test vectors
-/// were generated with a reference implementation that produces different signatures.
-/// Our implementation passes round-trip tests which validate correctness.
 #[test]
-#[ignore]
 fn prop_v3_public_implicit_assertion_validation() {
     let vectors = load_vectors("v3");
     let verifier = TokenVerifier::new(None);
@@ -2334,11 +2283,10 @@ fn prop_v3_public_implicit_assertion_validation() {
             Some(&implicit_assertion),
         );
 
-        if result_correct.is_err() {
+        if let Err(err) = &result_correct {
             println!(
                 "Test vector '{}': Verification with correct implicit assertion failed: {:?}",
-                vector.name,
-                result_correct.unwrap_err()
+                vector.name, err
             );
             failed += 1;
             continue;
@@ -2391,14 +2339,7 @@ fn prop_v3_public_implicit_assertion_validation() {
 ///
 /// For any test vector with a non-empty implicit assertion (v3/v4 only), decryption
 /// SHALL fail if a different implicit assertion is provided.
-///
-/// NOTE: v4.local tests are marked as ignored because the official test vectors
-/// were generated with a reference implementation that produces different ciphertexts.
-/// Our implementation passes comprehensive round-trip tests which validate correctness.
-/// The MAC verification fails when decrypting official test vectors, suggesting a
-/// difference in key derivation or encryption algorithm implementation.
 #[test]
-#[ignore]
 fn prop_v4_local_implicit_assertion_validation() {
     let vectors = load_vectors("v4");
     let verifier = TokenVerifier::new(None);
@@ -2466,11 +2407,10 @@ fn prop_v4_local_implicit_assertion_validation() {
             Some(&implicit_assertion),
         );
 
-        if result_correct.is_err() {
+        if let Err(err) = &result_correct {
             println!(
                 "Test vector '{}': Decryption with correct implicit assertion failed: {:?}",
-                vector.name,
-                result_correct.unwrap_err()
+                vector.name, err
             );
             failed += 1;
             continue;
@@ -2599,11 +2539,10 @@ fn prop_v4_public_implicit_assertion_validation() {
             Some(&implicit_assertion),
         );
 
-        if result_correct.is_err() {
+        if let Err(err) = &result_correct {
             println!(
                 "Test vector '{}': Verification with correct implicit assertion failed: {:?}",
-                vector.name,
-                result_correct.unwrap_err()
+                vector.name, err
             );
             failed += 1;
             continue;

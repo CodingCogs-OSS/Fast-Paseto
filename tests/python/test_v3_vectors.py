@@ -6,9 +6,8 @@ v3 is the NIST-compliant version of PASETO that uses:
 - v3.local: AES-256-CTR + HMAC-SHA-384 for authenticated encryption
 - v3.public: P-384 ECDSA for digital signatures
 
-NOTE: v3 support is NOT currently exposed in the Python API.
-The Rust implementation exists but is not wired up in lib.rs.
-These tests are marked as skipped until v3 is fully implemented.
+Official vector checks (including byte-exact re-encryption) live in
+tests/rust/v3_vectors.rs; these tests exercise the Python API.
 
 Reference: https://github.com/paseto-standard/paseto-spec/blob/master/docs/01-Protocol-Versions/Version3.md
 """
@@ -16,10 +15,6 @@ Reference: https://github.com/paseto-standard/paseto-spec/blob/master/docs/01-Pr
 import pytest
 
 import fast_paseto
-
-
-# Mark all tests in this module as skipped
-pytestmark = pytest.mark.skip(reason="v3 is not currently exposed in the Python API")
 
 
 class TestV3LocalRoundTrip:
@@ -124,17 +119,86 @@ class TestV3PublicRoundTrip:
 
     def test_basic_roundtrip(self):
         """Test basic v3.public sign/verify round-trip."""
-        # Note: v3 would need a different key generation function for P-384
-        # This test is a placeholder for when v3 is implemented
-        pass
+        secret_key, public_key = fast_paseto.generate_keypair("v3")
+        assert len(secret_key) == 48
+        assert len(public_key) == 49
+        assert public_key[0] in (2, 3)
+
+        payload = {"sub": "user123"}
+        token = fast_paseto.encode(secret_key, payload, purpose="public", version="v3")
+        assert token.startswith("v3.public.")
+
+        decoded = fast_paseto.decode(token, public_key, purpose="public", version="v3")
+        assert decoded.payload == payload
+        assert decoded.version == "v3"
+        assert decoded.purpose == "public"
 
     def test_roundtrip_with_footer(self):
         """Test v3.public round-trip with footer."""
-        pass
+        secret_key, public_key = fast_paseto.generate_keypair("v3")
+        payload = {"sub": "user123"}
+        footer = b"key-id-1"
+        token = fast_paseto.encode(
+            secret_key, payload, purpose="public", version="v3", footer=footer
+        )
+        decoded = fast_paseto.decode(
+            token, public_key, purpose="public", version="v3", footer=footer
+        )
+        assert decoded.payload == payload
 
     def test_roundtrip_with_implicit_assertion(self):
         """Test v3.public round-trip with implicit assertion."""
-        pass
+        secret_key, public_key = fast_paseto.generate_keypair("v3")
+        payload = {"sub": "user123"}
+        assertion = b"bound-context"
+        token = fast_paseto.encode(
+            secret_key,
+            payload,
+            purpose="public",
+            version="v3",
+            implicit_assertion=assertion,
+        )
+        decoded = fast_paseto.decode(
+            token,
+            public_key,
+            purpose="public",
+            version="v3",
+            implicit_assertion=assertion,
+        )
+        assert decoded.payload == payload
+
+        with pytest.raises(fast_paseto.PasetoCryptoError):
+            fast_paseto.decode(
+                token,
+                public_key,
+                purpose="public",
+                version="v3",
+                implicit_assertion=b"other",
+            )
+
+    def test_wrong_public_key_fails(self):
+        """A token signed by one key must not verify under another."""
+        secret_key, _ = fast_paseto.generate_keypair("v3")
+        _, other_public = fast_paseto.generate_keypair("v3")
+        token = fast_paseto.encode(secret_key, {"a": 1}, purpose="public", version="v3")
+        with pytest.raises(fast_paseto.PasetoCryptoError):
+            fast_paseto.decode(token, other_public, purpose="public", version="v3")
+
+    def test_paseto_instance_roundtrip(self):
+        """The Paseto class supports v3 like the module functions."""
+        paseto = fast_paseto.Paseto(default_exp=60, include_iat=True)
+        secret_key, public_key = fast_paseto.generate_keypair("v3")
+        token = paseto.encode(secret_key, {"sub": "a"}, purpose="public", version="v3")
+        decoded = paseto.decode(token, public_key, purpose="public", version="v3")
+        assert decoded.payload["sub"] == "a"
+        assert "exp" in decoded.payload
+
+        key = fast_paseto.generate_symmetric_key()
+        token = paseto.encode(key, {"sub": "b"}, purpose="local", version="v3")
+        assert (
+            paseto.decode(token, key, purpose="local", version="v3").payload["sub"]
+            == "b"
+        )
 
 
 class TestV3KeyLengths:
@@ -163,6 +227,13 @@ class TestV3KeyLengths:
         # Wrong length (64 bytes like Ed25519)
         with pytest.raises(fast_paseto.PasetoKeyError):
             fast_paseto.encode(b"x" * 64, payload, purpose="public", version="v3")
+
+    def test_v3_public_verifying_key_length(self):
+        """v3.public verification accepts 49- or 97-byte P-384 public keys only."""
+        secret_key, _ = fast_paseto.generate_keypair("v3")
+        token = fast_paseto.encode(secret_key, {"a": 1}, purpose="public", version="v3")
+        with pytest.raises(fast_paseto.PasetoKeyError):
+            fast_paseto.decode(token, b"x" * 32, purpose="public", version="v3")
 
 
 if __name__ == "__main__":

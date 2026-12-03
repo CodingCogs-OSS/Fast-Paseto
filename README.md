@@ -7,8 +7,10 @@ A high-performance [PASETO](https://paseto.io/) (Platform-Agnostic Security Toke
 - **Blazing fast** — Cryptographic operations implemented in Rust
 - **Zero Python dependencies** — Pure Rust extension module
 - **Type-safe** — Full type hints with `.pyi` stubs
-- **PASETO v2, v3, v4** — All modern versions supported
-- **PASERK support** — Key serialization, wrapping, and password protection
+- **PASETO v2, v3, v4** — Local and public tokens; v3 and v4 pass every official
+  [test vector](https://github.com/paseto-standard/test-vectors) and interoperate with other PASETO libraries
+- **PASERK support** — Key serialization, key IDs, wrapping, and password protection
+  (see [PASERK status](#paserk-status))
 - **PEM key loading** — Import Ed25519 keys from standard PEM format
 
 ## Performance
@@ -123,6 +125,22 @@ decoded = fast_paseto.decode(token, public_key, purpose="public")
 print(decoded.payload)  # {"user_id": 123, "permissions": ["read", "write"]}
 ```
 
+### v3 (NIST algorithms)
+
+```python
+import fast_paseto
+
+# v3.local: AES-256-CTR + HMAC-SHA384 with a 32-byte key
+key = fast_paseto.generate_symmetric_key()
+token = fast_paseto.encode(key, {"user_id": 123}, version="v3")
+decoded = fast_paseto.decode(token, key, version="v3")
+
+# v3.public: ECDSA P-384 (48-byte secret key, 49-byte compressed public key)
+secret_key, public_key = fast_paseto.generate_keypair("v3")
+token = fast_paseto.encode(secret_key, {"user_id": 123}, purpose="public", version="v3")
+decoded = fast_paseto.decode(token, public_key, purpose="public", version="v3")
+```
+
 ## Using the Paseto Class
 
 For applications that need consistent defaults across multiple tokens:
@@ -158,11 +176,38 @@ print(decoded["user_id"])  # 123
 
 | Version | Local (Encryption) | Public (Signatures) |
 |---------|-------------------|---------------------|
-| v4 (default) | XChaCha20-Poly1305 | Ed25519 |
+| v4 (default) | XChaCha20 + BLAKE2b-MAC | Ed25519 |
 | v3 | AES-256-CTR + HMAC-SHA384 | ECDSA P-384 |
 | v2 | XChaCha20-Poly1305 | Ed25519 |
 
+## Upgrading from 0.1.0
+
+fast-paseto 0.1.0 produced v4.local tokens that did not follow the PASETO
+specification, so no other library could read them. Version 1.0.0 creates
+spec-compliant tokens and still decodes 0.1.0 tokens, so upgrading does not log
+anyone out:
+
+- `encode()` always produces spec-compliant tokens.
+- `decode()` checks the spec format first. If that fails, it retries with the
+  0.1.0 format and, on success, emits a `DeprecationWarning`. Wrong keys,
+  footers and implicit assertions are still rejected.
+- Decoding 0.1.0 tokens is deprecated and will be removed in **1.1.0**. Re-issue
+  long-lived tokens before upgrading to 1.1.0.
+- Tokens created by 1.0.0 cannot be read by 0.1.0. When several services share
+  tokens, upgrade the services that decode first, then the ones that encode.
+
+To find code paths that still receive 0.1.0 tokens, turn the warning into an
+error in tests: `python -W error::DeprecationWarning -m pytest`.
+
 ## Key Management (PASERK)
+
+### PASERK status
+
+`k4.local`, `k4.secret` and `k4.public` serialization follow the PASERK
+specification. Key IDs (`lid`/`sid`/`pid`), wrapping (`local-wrap`/`secret-wrap`)
+and password protection (`local-pw`/`secret-pw`) are unchanged from 0.1.0: they
+work within fast-paseto but do not yet match the PASERK test vectors, so other
+libraries cannot read them.
 
 ### Key Serialization
 
@@ -304,9 +349,11 @@ except PasetoError as e:
 
 | Key Type | Length | Token Type |
 |----------|--------|------------|
-| Symmetric | 32 bytes | local |
-| Ed25519 Secret | 64 bytes | public (signing) |
-| Ed25519 Public | 32 bytes | public (verification) |
+| Symmetric | 32 bytes | local (v2, v3, v4) |
+| Ed25519 Secret | 64 bytes | v2/v4 public (signing) |
+| Ed25519 Public | 32 bytes | v2/v4 public (verification) |
+| P-384 Secret | 48 bytes | v3 public (signing) |
+| P-384 Public | 49 bytes compressed (97 uncompressed accepted) | v3 public (verification) |
 
 ## Development
 
@@ -331,6 +378,9 @@ maturin develop
 ```bash
 # Rust tests
 cargo test
+
+# Official PASETO test vectors (release gate)
+cargo test --features test-vectors
 
 # Python tests (requires maturin develop first)
 pytest

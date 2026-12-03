@@ -3,10 +3,9 @@
 //! This module implements token verification (decryption/signature verification) for PASETO tokens.
 
 use crate::error::PasetoError;
+use crate::local_keys::{V3LocalKeys, V4LocalKeys, check_local_key};
 use crate::pae::Pae;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use blake2::Blake2bMac512;
-use blake2::digest::{KeyInit, Mac};
 use chacha20::XChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use subtle::ConstantTimeEq;
@@ -15,19 +14,16 @@ use subtle::ConstantTimeEq;
 use p384::ecdsa::{
     Signature as P384Signature, VerifyingKey as P384VerifyingKey, signature::Verifier,
 };
-use p384::elliptic_curve::sec1::FromEncodedPoint;
+use p384::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
 use p384::{EncodedPoint, PublicKey as P384PublicKey};
 
 // v3.local imports
 use aes::Aes256;
 use ctr::Ctr128BE;
-use hkdf::Hkdf;
-use hmac::Hmac;
-use sha2::Sha384;
 
 // v2.local imports
 use chacha20poly1305::{
-    XChaCha20Poly1305,
+    KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
 
@@ -147,7 +143,7 @@ impl TokenVerifier {
         // Verify footer matches if provided
         let footer_bytes = footer.unwrap_or(b"");
         let token_footer_bytes = token_footer.as_deref().unwrap_or(b"");
-        if footer_bytes != token_footer_bytes {
+        if !bool::from(footer_bytes.ct_eq(token_footer_bytes)) {
             return Err(PasetoError::FooterMismatch);
         }
 
@@ -265,16 +261,24 @@ impl TokenVerifier {
         // Verify footer matches if provided
         let footer_bytes = footer.unwrap_or(b"");
         let token_footer_bytes = token_footer.as_deref().unwrap_or(b"");
-        if footer_bytes != token_footer_bytes {
+        if !bool::from(footer_bytes.ct_eq(token_footer_bytes)) {
             return Err(PasetoError::FooterMismatch);
         }
 
         // Build pre-authentication encoding for signature verification
-        // PAE(version.purpose, payload, footer, implicit_assertion)
+        // PAE(pk, version.purpose, payload, footer, implicit_assertion), where pk
+        // is the 49-byte compressed SEC1 encoding of the verifying key
+        let compressed_key = pk.to_encoded_point(true);
         let header = b"v3.public.";
         let implicit_bytes = implicit_assertion.unwrap_or(b"");
 
-        let pae_pieces: Vec<&[u8]> = vec![header, message, token_footer_bytes, implicit_bytes];
+        let pae_pieces: Vec<&[u8]> = vec![
+            compressed_key.as_bytes(),
+            header,
+            message,
+            token_footer_bytes,
+            implicit_bytes,
+        ];
         let m2 = Pae::encode(&pae_pieces);
 
         // Verify signature
@@ -377,7 +381,7 @@ impl TokenVerifier {
         // Verify footer matches if provided
         let footer_bytes = footer.unwrap_or(b"");
         let token_footer_bytes = token_footer.as_deref().unwrap_or(b"");
-        if footer_bytes != token_footer_bytes {
+        if !bool::from(footer_bytes.ct_eq(token_footer_bytes)) {
             return Err(PasetoError::FooterMismatch);
         }
 
@@ -398,6 +402,10 @@ impl TokenVerifier {
     }
 
     /// Verify and decrypt a v4.local token
+    ///
+    /// Implements PASETO v4.local decryption as specified. Tokens produced by
+    /// fast-paseto 0.1.0 fail this check with `AuthenticationFailed`; see
+    /// [`crate::legacy::v4_local_decrypt`] for the deprecated compatibility path.
     ///
     /// # Arguments
     /// * `token` - Token string to verify
@@ -420,136 +428,31 @@ impl TokenVerifier {
         footer: Option<&[u8]>,
         implicit_assertion: Option<&[u8]>,
     ) -> Result<Vec<u8>, PasetoError> {
-        // Validate key length
-        if key.len() != 32 {
-            return Err(PasetoError::InvalidKeyLength {
-                expected: 32,
-                actual: key.len(),
-            });
+        check_local_key(key)?;
+        let parts = split_local_token(token, "v4", 32, footer.unwrap_or_default())?;
+        let keys = V4LocalKeys::derive(key, &parts.nonce)?;
+        let expected = keys.tag(
+            &parts.nonce,
+            &parts.ciphertext,
+            &parts.footer,
+            implicit_assertion.unwrap_or_default(),
+        )?;
+
+        // Constant-time tag check before any decryption
+        if !bool::from(expected.ct_eq(parts.tag.as_slice())) {
+            return Err(PasetoError::AuthenticationFailed);
         }
 
-        // Convert key to array
-        let key_array: [u8; 32] = key.try_into().unwrap();
-
-        // Parse token format: v4.local.payload[.footer]
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() < 3 || parts.len() > 4 {
-            return Err(PasetoError::InvalidTokenFormat(
-                "Token must have 3 or 4 parts separated by '.'".to_string(),
-            ));
-        }
-
-        // Validate version and purpose
-        if parts[0] != "v4" {
-            return Err(PasetoError::InvalidTokenFormat(format!(
-                "Expected version 'v4', got '{}'",
-                parts[0]
-            )));
-        }
-        if parts[1] != "local" {
-            return Err(PasetoError::InvalidTokenFormat(format!(
-                "Expected purpose 'local', got '{}'",
-                parts[1]
-            )));
-        }
-
-        // Decode payload
-        let payload_bytes = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|e| {
-            PasetoError::InvalidTokenFormat(format!("Invalid base64url payload: {}", e))
-        })?;
-
-        // Payload must be at least 32 (nonce) + 32 (tag) = 64 bytes
-        if payload_bytes.len() < 64 {
-            return Err(PasetoError::InvalidTokenFormat(
-                "Payload too short (minimum 64 bytes)".to_string(),
-            ));
-        }
-
-        // Extract nonce (first 32 bytes)
-        let nonce: [u8; 32] = payload_bytes[..32].try_into().unwrap();
-
-        // Extract ciphertext (middle bytes)
-        let ciphertext_end = payload_bytes.len() - 32;
-        let ciphertext = &payload_bytes[32..ciphertext_end];
-
-        // Extract tag (last 32 bytes)
-        let received_tag: [u8; 32] = payload_bytes[ciphertext_end..].try_into().unwrap();
-
-        // Handle footer
-        let token_footer = if parts.len() == 4 {
-            Some(URL_SAFE_NO_PAD.decode(parts[3]).map_err(|e| {
-                PasetoError::InvalidTokenFormat(format!("Invalid base64url footer: {}", e))
-            })?)
-        } else {
-            None
-        };
-
-        // Verify footer matches if provided
-        let footer_bytes = footer.unwrap_or(b"");
-        let token_footer_bytes = token_footer.as_deref().unwrap_or(b"");
-        if footer_bytes != token_footer_bytes {
-            return Err(PasetoError::FooterMismatch);
-        }
-
-        // Derive encryption and authentication keys using BLAKE2b
-        let mut ek_input = Vec::new();
-        ek_input.extend_from_slice(b"paseto-encryption-key");
-        ek_input.extend_from_slice(&nonce);
-        let mut ek_mac = <Blake2bMac512 as KeyInit>::new_from_slice(&key_array).map_err(|e| {
-            PasetoError::CryptoError(format!("EK MAC initialization failed: {}", e))
-        })?;
-        ek_mac.update(&ek_input);
-        let ek_result = ek_mac.finalize();
-        let ek: [u8; 32] = ek_result.into_bytes()[..32].try_into().unwrap();
-
-        let mut ak_input = Vec::new();
-        ak_input.extend_from_slice(b"paseto-auth-key-for-aead");
-        ak_input.extend_from_slice(&nonce);
-        let mut ak_mac = <Blake2bMac512 as KeyInit>::new_from_slice(&key_array).map_err(|e| {
-            PasetoError::CryptoError(format!("AK MAC initialization failed: {}", e))
-        })?;
-        ak_mac.update(&ak_input);
-        let ak_result = ak_mac.finalize();
-        let ak: [u8; 32] = ak_result.into_bytes()[..32].try_into().unwrap();
-
-        // Build pre-authentication encoding
-        let header = b"v4.local.";
-        let implicit_bytes = implicit_assertion.unwrap_or(b"");
-
-        let pae_pieces: Vec<&[u8]> = vec![
-            header,
-            &nonce,
-            ciphertext,
-            token_footer_bytes,
-            implicit_bytes,
-        ];
-        let pae = Pae::encode(&pae_pieces);
-
-        // Compute expected authentication tag using BLAKE2b-MAC
-        let mut mac = <Blake2bMac512 as KeyInit>::new_from_slice(&ak)
-            .map_err(|e| PasetoError::CryptoError(format!("MAC initialization failed: {}", e)))?;
-        mac.update(&pae);
-        let computed_tag = mac.finalize().into_bytes();
-
-        // Use constant-time comparison for MAC verification
-        let computed_tag_32: [u8; 32] = computed_tag[..32].try_into().unwrap();
-        if computed_tag_32.ct_eq(&received_tag).into() {
-            // MAC verification succeeded, decrypt the ciphertext
-            let xchacha_nonce: [u8; 24] = nonce[..24].try_into().unwrap();
-            let mut cipher = XChaCha20::new((&ek).into(), &xchacha_nonce.into());
-            let mut plaintext = ciphertext.to_vec();
-            cipher.apply_keystream(&mut plaintext);
-
-            Ok(plaintext)
-        } else {
-            Err(PasetoError::AuthenticationFailed)
-        }
+        let mut plaintext = parts.ciphertext;
+        let mut cipher = XChaCha20::new((&keys.ek).into(), (&keys.n2).into());
+        cipher.apply_keystream(&mut plaintext);
+        Ok(plaintext)
     }
 
     /// Verify and decrypt a v3.local token (NIST-compliant symmetric encryption)
     ///
-    /// Uses AES-256-CTR decryption with HMAC-SHA384 for authenticated decryption.
-    /// This provides NIST-compliant cryptography for regulated environments.
+    /// Implements PASETO v3.local decryption as specified: HKDF-SHA384 key
+    /// splitting, HMAC-SHA384 verification, then AES-256-CTR decryption.
     ///
     /// # Arguments
     /// * `token` - Token string to verify
@@ -572,123 +475,25 @@ impl TokenVerifier {
         footer: Option<&[u8]>,
         implicit_assertion: Option<&[u8]>,
     ) -> Result<Vec<u8>, PasetoError> {
-        // Validate key length
-        if key.len() != 32 {
-            return Err(PasetoError::InvalidKeyLength {
-                expected: 32,
-                actual: key.len(),
-            });
+        check_local_key(key)?;
+        let parts = split_local_token(token, "v3", 48, footer.unwrap_or_default())?;
+        let keys = V3LocalKeys::derive(key, &parts.nonce)?;
+        let expected = keys.tag(
+            &parts.nonce,
+            &parts.ciphertext,
+            &parts.footer,
+            implicit_assertion.unwrap_or_default(),
+        )?;
+
+        // Constant-time tag check before any decryption
+        if !bool::from(expected.ct_eq(parts.tag.as_slice())) {
+            return Err(PasetoError::AuthenticationFailed);
         }
 
-        // Parse token format: v3.local.payload[.footer]
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() < 3 || parts.len() > 4 {
-            return Err(PasetoError::InvalidTokenFormat(
-                "Token must have 3 or 4 parts separated by '.'".to_string(),
-            ));
-        }
-
-        // Validate version and purpose
-        if parts[0] != "v3" {
-            return Err(PasetoError::InvalidTokenFormat(format!(
-                "Expected version 'v3', got '{}'",
-                parts[0]
-            )));
-        }
-        if parts[1] != "local" {
-            return Err(PasetoError::InvalidTokenFormat(format!(
-                "Expected purpose 'local', got '{}'",
-                parts[1]
-            )));
-        }
-
-        // Decode payload
-        let payload_bytes = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|e| {
-            PasetoError::InvalidTokenFormat(format!("Invalid base64url payload: {}", e))
-        })?;
-
-        // Payload must be at least 32 (nonce) + 48 (tag) = 80 bytes
-        if payload_bytes.len() < 80 {
-            return Err(PasetoError::InvalidTokenFormat(
-                "Payload too short (minimum 80 bytes for v3.local)".to_string(),
-            ));
-        }
-
-        // Extract nonce (first 32 bytes)
-        let nonce: [u8; 32] = payload_bytes[..32].try_into().unwrap();
-
-        // Extract ciphertext (middle bytes)
-        let ciphertext_end = payload_bytes.len() - 48;
-        let ciphertext = &payload_bytes[32..ciphertext_end];
-
-        // Extract tag (last 48 bytes - HMAC-SHA384 output)
-        let received_tag: [u8; 48] = payload_bytes[ciphertext_end..].try_into().unwrap();
-
-        // Handle footer
-        let token_footer = if parts.len() == 4 {
-            Some(URL_SAFE_NO_PAD.decode(parts[3]).map_err(|e| {
-                PasetoError::InvalidTokenFormat(format!("Invalid base64url footer: {}", e))
-            })?)
-        } else {
-            None
-        };
-
-        // Verify footer matches if provided
-        let footer_bytes = footer.unwrap_or(b"");
-        let token_footer_bytes = token_footer.as_deref().unwrap_or(b"");
-        if footer_bytes != token_footer_bytes {
-            return Err(PasetoError::FooterMismatch);
-        }
-
-        // Derive encryption key using HKDF-SHA384
-        let hkdf = Hkdf::<Sha384>::new(None, key);
-        let mut ek_info = Vec::new();
-        ek_info.extend_from_slice(b"paseto-encryption-key");
-        ek_info.extend_from_slice(&nonce);
-        let mut ek = [0u8; 32];
-        hkdf.expand(&ek_info, &mut ek)
-            .map_err(|e| PasetoError::CryptoError(format!("HKDF expand failed: {}", e)))?;
-
-        // Derive authentication key using HKDF-SHA384
-        let mut ak_info = Vec::new();
-        ak_info.extend_from_slice(b"paseto-auth-key-for-aead");
-        ak_info.extend_from_slice(&nonce);
-        let mut ak = [0u8; 32];
-        hkdf.expand(&ak_info, &mut ak)
-            .map_err(|e| PasetoError::CryptoError(format!("HKDF expand failed: {}", e)))?;
-
-        // Build pre-authentication encoding
-        let header = b"v3.local.";
-        let implicit_bytes = implicit_assertion.unwrap_or(b"");
-
-        let pae_pieces: Vec<&[u8]> = vec![
-            header,
-            &nonce,
-            ciphertext,
-            token_footer_bytes,
-            implicit_bytes,
-        ];
-        let pae = Pae::encode(&pae_pieces);
-
-        // Compute expected authentication tag using HMAC-SHA384
-        let mut mac = <Hmac<Sha384> as KeyInit>::new_from_slice(&ak)
-            .map_err(|e| PasetoError::CryptoError(format!("HMAC init failed: {}", e)))?;
-        mac.update(&pae);
-        let computed_tag = mac.finalize().into_bytes();
-
-        // Use constant-time comparison for HMAC verification
-        let computed_tag_48: [u8; 48] = computed_tag.as_slice().try_into().unwrap();
-        if computed_tag_48.ct_eq(&received_tag).into() {
-            // HMAC verification succeeded, decrypt the ciphertext
-            let iv: [u8; 16] = nonce[..16].try_into().unwrap();
-            let mut cipher = Ctr128BE::<Aes256>::new((&ek).into(), (&iv).into());
-            let mut plaintext = ciphertext.to_vec();
-            cipher.apply_keystream(&mut plaintext);
-
-            Ok(plaintext)
-        } else {
-            Err(PasetoError::AuthenticationFailed)
-        }
+        let mut plaintext = parts.ciphertext;
+        let mut cipher = Ctr128BE::<Aes256>::new((&keys.ek).into(), (&keys.n2).into());
+        cipher.apply_keystream(&mut plaintext);
+        Ok(plaintext)
     }
 
     /// Verify and decrypt a v2.local token (legacy symmetric encryption)
@@ -781,7 +586,7 @@ impl TokenVerifier {
         // Verify footer matches if provided
         let footer_bytes = footer.unwrap_or(b"");
         let token_footer_bytes = token_footer.as_deref().unwrap_or(b"");
-        if footer_bytes != token_footer_bytes {
+        if !bool::from(footer_bytes.ct_eq(token_footer_bytes)) {
             return Err(PasetoError::FooterMismatch);
         }
 
@@ -807,6 +612,80 @@ impl TokenVerifier {
 
         Ok(plaintext)
     }
+}
+
+/// Decoded pieces of a local token: `n || c || t` plus its footer.
+#[derive(Debug)]
+pub(crate) struct LocalTokenParts {
+    /// Random 32-byte token nonce (`n`)
+    pub nonce: [u8; 32],
+    /// Ciphertext (`c`)
+    pub ciphertext: Vec<u8>,
+    /// Authentication tag (`t`)
+    pub tag: Vec<u8>,
+    /// Decoded footer (empty when the token has none)
+    pub footer: Vec<u8>,
+}
+
+/// Parse `{version}.local.payload[.footer]` and check the expected footer.
+///
+/// `tag_len` is 32 for v4.local and 48 for v3.local. The footer comparison is
+/// constant time.
+pub(crate) fn split_local_token(
+    token: &str,
+    version: &str,
+    tag_len: usize,
+    expected_footer: &[u8],
+) -> Result<LocalTokenParts, PasetoError> {
+    let parts: Vec<&str> = token.split('.').collect();
+    if parts.len() < 3 || parts.len() > 4 {
+        return Err(PasetoError::InvalidTokenFormat(
+            "Token must have 3 or 4 parts separated by '.'".to_string(),
+        ));
+    }
+    if parts[0] != version {
+        return Err(PasetoError::InvalidTokenFormat(format!(
+            "Expected version '{}', got '{}'",
+            version, parts[0]
+        )));
+    }
+    if parts[1] != "local" {
+        return Err(PasetoError::InvalidTokenFormat(format!(
+            "Expected purpose 'local', got '{}'",
+            parts[1]
+        )));
+    }
+
+    let payload = URL_SAFE_NO_PAD.decode(parts[2]).map_err(|e| {
+        PasetoError::InvalidTokenFormat(format!("Invalid base64url payload: {}", e))
+    })?;
+    let min_len = 32 + tag_len;
+    if payload.len() < min_len {
+        return Err(PasetoError::InvalidTokenFormat(format!(
+            "Payload too short (minimum {} bytes for {}.local)",
+            min_len, version
+        )));
+    }
+
+    let footer = match parts.get(3) {
+        Some(encoded) => URL_SAFE_NO_PAD.decode(encoded).map_err(|e| {
+            PasetoError::InvalidTokenFormat(format!("Invalid base64url footer: {}", e))
+        })?,
+        None => Vec::new(),
+    };
+    if !bool::from(expected_footer.ct_eq(footer.as_slice())) {
+        return Err(PasetoError::FooterMismatch);
+    }
+
+    let tag_start = payload.len() - tag_len;
+    let mut nonce = [0u8; 32];
+    nonce.copy_from_slice(&payload[..32]);
+    Ok(LocalTokenParts {
+        nonce,
+        ciphertext: payload[32..tag_start].to_vec(),
+        tag: payload[tag_start..].to_vec(),
+        footer,
+    })
 }
 
 #[cfg(test)]

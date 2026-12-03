@@ -6,14 +6,14 @@ fast-paseto is a high-performance [PASETO](https://paseto.io/) (Platform-Agnosti
 
 | Type | Crypto (v4) | Use Case |
 |------|-------------|----------|
-| `local` (symmetric) | XChaCha20-Poly1305 | Encrypted, confidential data |
+| `local` (symmetric) | XChaCha20 + BLAKE2b-MAC | Encrypted, confidential data |
 | `public` (asymmetric) | Ed25519 signatures | Signed, verifiable data (NOT encrypted) |
 
 ## Supported Versions
 
 | Version | Local (encryption) | Public (signatures) |
 |---------|--------------------|----------------------|
-| v4 (default) | XChaCha20-Poly1305 | Ed25519 |
+| v4 (default) | XChaCha20 + BLAKE2b-MAC | Ed25519 |
 | v3 (NIST) | AES-256-CTR + HMAC-SHA384 | ECDSA P-384 |
 | v2 (legacy) | XChaCha20-Poly1305 | Ed25519 |
 

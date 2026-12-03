@@ -3,10 +3,9 @@
 //! This module implements token generation (encryption/signing) for PASETO tokens.
 
 use crate::error::PasetoError;
+use crate::local_keys::{V3LocalKeys, V4LocalKeys};
 use crate::pae::Pae;
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
-use blake2::Blake2bMac512;
-use blake2::digest::{KeyInit, Mac};
 use chacha20::XChaCha20;
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use rand::{RngCore, rngs::OsRng};
@@ -14,16 +13,13 @@ use rand::{RngCore, rngs::OsRng};
 // v3.local imports
 use aes::Aes256;
 use ctr::Ctr128BE;
-use hkdf::Hkdf;
-use hmac::Hmac;
-use sha2::Sha384;
 
 // v3.public imports
 use p384::ecdsa::{Signature as P384Signature, SigningKey as P384SigningKey, signature::Signer};
 
 // v2.local imports
 use chacha20poly1305::{
-    XChaCha20Poly1305,
+    KeyInit, XChaCha20Poly1305,
     aead::{Aead, Payload},
 };
 
@@ -219,12 +215,20 @@ impl TokenGenerator {
             .map_err(|e| PasetoError::InvalidKeyFormat(format!("Invalid P-384 key: {}", e)))?;
 
         // Build pre-authentication encoding for signature
-        // PAE(version.purpose, payload, footer, implicit_assertion)
+        // PAE(pk, version.purpose, payload, footer, implicit_assertion), where pk
+        // is the 49-byte compressed SEC1 public key of the signer
+        let public_key = signing_key.verifying_key().to_encoded_point(true);
         let header = b"v3.public.";
         let footer_bytes = footer.unwrap_or(b"");
         let implicit_bytes = implicit_assertion.unwrap_or(b"");
 
-        let pae_pieces: Vec<&[u8]> = vec![header, payload, footer_bytes, implicit_bytes];
+        let pae_pieces: Vec<&[u8]> = vec![
+            public_key.as_bytes(),
+            header,
+            payload,
+            footer_bytes,
+            implicit_bytes,
+        ];
         let m2 = Pae::encode(&pae_pieces);
 
         // Sign the PAE
@@ -253,7 +257,8 @@ impl TokenGenerator {
 
     /// Generate a v4.local token (symmetric encryption)
     ///
-    /// Uses XChaCha20 encryption with BLAKE2b-MAC for authenticated encryption.
+    /// Implements PASETO v4.local as specified: keyed BLAKE2b key splitting,
+    /// XChaCha20 encryption and a 32-byte keyed BLAKE2b tag (encrypt-then-MAC).
     ///
     /// # Arguments
     /// * `key` - 32-byte symmetric key
@@ -268,96 +273,22 @@ impl TokenGenerator {
     /// Returns `PasetoError::InvalidKeyLength` if key is not 32 bytes
     ///
     /// # Token Format
-    /// `v4.local.base64url(encrypted_payload)[.base64url(footer)]`
+    /// `v4.local.base64url(nonce || ciphertext || tag)[.base64url(footer)]`
     pub fn v4_local_encrypt(
         key: &[u8],
         payload: &[u8],
         footer: Option<&[u8]>,
         implicit_assertion: Option<&[u8]>,
     ) -> Result<String, PasetoError> {
-        // Validate key length
-        if key.len() != 32 {
-            return Err(PasetoError::InvalidKeyLength {
-                expected: 32,
-                actual: key.len(),
-            });
-        }
-
-        // Convert key to array
-        let key_array: [u8; 32] = key.try_into().unwrap();
-
-        // Generate random 32-byte nonce
         let mut nonce = [0u8; 32];
         OsRng.fill_bytes(&mut nonce);
-
-        // Derive encryption and authentication keys using BLAKE2b
-        // Ek = BLAKE2b(key=key, message="paseto-encryption-key" || nonce, size=32)
-        // Ak = BLAKE2b(key=key, message="paseto-auth-key-for-aead" || nonce, size=32)
-
-        // For keyed hashing, we use BLAKE2b-MAC
-        let mut ek_input = Vec::new();
-        ek_input.extend_from_slice(b"paseto-encryption-key");
-        ek_input.extend_from_slice(&nonce);
-        let mut ek_mac = <Blake2bMac512 as KeyInit>::new_from_slice(&key_array).map_err(|e| {
-            PasetoError::CryptoError(format!("EK MAC initialization failed: {}", e))
-        })?;
-        ek_mac.update(&ek_input);
-        let ek_result = ek_mac.finalize();
-        let ek: [u8; 32] = ek_result.into_bytes()[..32].try_into().unwrap();
-
-        let mut ak_input = Vec::new();
-        ak_input.extend_from_slice(b"paseto-auth-key-for-aead");
-        ak_input.extend_from_slice(&nonce);
-        let mut ak_mac = <Blake2bMac512 as KeyInit>::new_from_slice(&key_array).map_err(|e| {
-            PasetoError::CryptoError(format!("AK MAC initialization failed: {}", e))
-        })?;
-        ak_mac.update(&ak_input);
-        let ak_result = ak_mac.finalize();
-        let ak: [u8; 32] = ak_result.into_bytes()[..32].try_into().unwrap();
-
-        // Encrypt payload using XChaCha20
-        // The nonce for XChaCha20 is the first 24 bytes of our 32-byte nonce
-        let xchacha_nonce: [u8; 24] = nonce[..24].try_into().unwrap();
-        let mut cipher = XChaCha20::new((&ek).into(), &xchacha_nonce.into());
-        let mut ciphertext = payload.to_vec();
-        cipher.apply_keystream(&mut ciphertext);
-
-        // Build pre-authentication encoding
-        // PAE(version.purpose, nonce, ciphertext, footer, implicit_assertion)
-        let header = b"v4.local.";
-        let footer_bytes = footer.unwrap_or(b"");
-        let implicit_bytes = implicit_assertion.unwrap_or(b"");
-
-        let pae_pieces: Vec<&[u8]> =
-            vec![header, &nonce, &ciphertext, footer_bytes, implicit_bytes];
-        let pae = Pae::encode(&pae_pieces);
-
-        // Compute authentication tag using BLAKE2b-MAC
-        let mut mac = <Blake2bMac512 as KeyInit>::new_from_slice(&ak)
-            .map_err(|e| PasetoError::CryptoError(format!("MAC initialization failed: {}", e)))?;
-        mac.update(&pae);
-        let tag = mac.finalize().into_bytes();
-
-        // Concatenate nonce || ciphertext || tag[..32]
-        let mut token_bytes = Vec::with_capacity(32 + ciphertext.len() + 32);
-        token_bytes.extend_from_slice(&nonce);
-        token_bytes.extend_from_slice(&ciphertext);
-        token_bytes.extend_from_slice(&tag[..32]); // Use first 32 bytes of 64-byte tag
-
-        // Encode as base64url
-        let encoded_payload = URL_SAFE_NO_PAD.encode(&token_bytes);
-
-        // Build final token string
-        let mut token = format!("v4.local.{}", encoded_payload);
-        if let Some(f) = footer
-            && !f.is_empty()
-        {
-            let encoded_footer = URL_SAFE_NO_PAD.encode(f);
-            token.push('.');
-            token.push_str(&encoded_footer);
-        }
-
-        Ok(token)
+        Self::v4_local_seal(
+            key,
+            payload,
+            footer.unwrap_or_default(),
+            implicit_assertion.unwrap_or_default(),
+            &nonce,
+        )
     }
 
     /// Generate a v4.local token with a fixed nonce (test-only)
@@ -388,93 +319,43 @@ impl TokenGenerator {
         implicit_assertion: Option<&[u8]>,
         nonce: &[u8; 32],
     ) -> Result<String, PasetoError> {
-        // Validate key length
-        if key.len() != 32 {
-            return Err(PasetoError::InvalidKeyLength {
-                expected: 32,
-                actual: key.len(),
-            });
-        }
+        Self::v4_local_seal(
+            key,
+            payload,
+            footer.unwrap_or_default(),
+            implicit_assertion.unwrap_or_default(),
+            nonce,
+        )
+    }
 
-        // Convert key to array
-        let key_array: [u8; 32] = key.try_into().unwrap();
+    /// Encrypt and authenticate a v4.local token with the given nonce.
+    fn v4_local_seal(
+        key: &[u8],
+        payload: &[u8],
+        footer: &[u8],
+        implicit_assertion: &[u8],
+        nonce: &[u8; 32],
+    ) -> Result<String, PasetoError> {
+        let keys = V4LocalKeys::derive(key, nonce)?;
 
-        // Use provided nonce instead of generating random one
-        // (This is the only difference from v4_local_encrypt)
-
-        // Derive encryption and authentication keys using BLAKE2b
-        // Ek = BLAKE2b(key=key, message="paseto-encryption-key" || nonce, size=32)
-        // Ak = BLAKE2b(key=key, message="paseto-auth-key-for-aead" || nonce, size=32)
-
-        // For keyed hashing, we use BLAKE2b-MAC
-        let mut ek_input = Vec::new();
-        ek_input.extend_from_slice(b"paseto-encryption-key");
-        ek_input.extend_from_slice(nonce);
-        let mut ek_mac = <Blake2bMac512 as KeyInit>::new_from_slice(&key_array).map_err(|e| {
-            PasetoError::CryptoError(format!("EK MAC initialization failed: {}", e))
-        })?;
-        ek_mac.update(&ek_input);
-        let ek_result = ek_mac.finalize();
-        let ek: [u8; 32] = ek_result.into_bytes()[..32].try_into().unwrap();
-
-        let mut ak_input = Vec::new();
-        ak_input.extend_from_slice(b"paseto-auth-key-for-aead");
-        ak_input.extend_from_slice(nonce);
-        let mut ak_mac = <Blake2bMac512 as KeyInit>::new_from_slice(&key_array).map_err(|e| {
-            PasetoError::CryptoError(format!("AK MAC initialization failed: {}", e))
-        })?;
-        ak_mac.update(&ak_input);
-        let ak_result = ak_mac.finalize();
-        let ak: [u8; 32] = ak_result.into_bytes()[..32].try_into().unwrap();
-
-        // Encrypt payload using XChaCha20
-        // The nonce for XChaCha20 is the first 24 bytes of our 32-byte nonce
-        let xchacha_nonce: [u8; 24] = nonce[..24].try_into().unwrap();
-        let mut cipher = XChaCha20::new((&ek).into(), &xchacha_nonce.into());
         let mut ciphertext = payload.to_vec();
+        let mut cipher = XChaCha20::new((&keys.ek).into(), (&keys.n2).into());
         cipher.apply_keystream(&mut ciphertext);
 
-        // Build pre-authentication encoding
-        // PAE(version.purpose, nonce, ciphertext, footer, implicit_assertion)
-        let header = b"v4.local.";
-        let footer_bytes = footer.unwrap_or(b"");
-        let implicit_bytes = implicit_assertion.unwrap_or(b"");
+        let tag = keys.tag(nonce, &ciphertext, footer, implicit_assertion)?;
 
-        let pae_pieces: Vec<&[u8]> = vec![header, nonce, &ciphertext, footer_bytes, implicit_bytes];
-        let pae = Pae::encode(&pae_pieces);
-
-        // Compute authentication tag using BLAKE2b-MAC
-        let mut mac = <Blake2bMac512 as KeyInit>::new_from_slice(&ak)
-            .map_err(|e| PasetoError::CryptoError(format!("MAC initialization failed: {}", e)))?;
-        mac.update(&pae);
-        let tag = mac.finalize().into_bytes();
-
-        // Concatenate nonce || ciphertext || tag[..32]
         let mut token_bytes = Vec::with_capacity(32 + ciphertext.len() + 32);
         token_bytes.extend_from_slice(nonce);
         token_bytes.extend_from_slice(&ciphertext);
-        token_bytes.extend_from_slice(&tag[..32]); // Use first 32 bytes of 64-byte tag
+        token_bytes.extend_from_slice(&tag);
 
-        // Encode as base64url
-        let encoded_payload = URL_SAFE_NO_PAD.encode(&token_bytes);
-
-        // Build final token string
-        let mut token = format!("v4.local.{}", encoded_payload);
-        if let Some(f) = footer
-            && !f.is_empty()
-        {
-            let encoded_footer = URL_SAFE_NO_PAD.encode(f);
-            token.push('.');
-            token.push_str(&encoded_footer);
-        }
-
-        Ok(token)
+        Ok(Self::assemble("v4.local.", &token_bytes, footer))
     }
 
     /// Generate a v3.local token (NIST-compliant symmetric encryption)
     ///
-    /// Uses AES-256-CTR encryption with HMAC-SHA384 for authenticated encryption.
-    /// This provides NIST-compliant cryptography for regulated environments.
+    /// Implements PASETO v3.local as specified: HKDF-SHA384 key splitting,
+    /// AES-256-CTR encryption and an HMAC-SHA384 tag (encrypt-then-MAC).
     ///
     /// # Arguments
     /// * `key` - 32-byte symmetric key
@@ -496,76 +377,15 @@ impl TokenGenerator {
         footer: Option<&[u8]>,
         implicit_assertion: Option<&[u8]>,
     ) -> Result<String, PasetoError> {
-        // Validate key length
-        if key.len() != 32 {
-            return Err(PasetoError::InvalidKeyLength {
-                expected: 32,
-                actual: key.len(),
-            });
-        }
-
-        // Generate random 32-byte nonce
         let mut nonce = [0u8; 32];
         OsRng.fill_bytes(&mut nonce);
-
-        // Derive encryption key using HKDF-SHA384
-        let hkdf = Hkdf::<Sha384>::new(None, key);
-        let mut ek_info = Vec::new();
-        ek_info.extend_from_slice(b"paseto-encryption-key");
-        ek_info.extend_from_slice(&nonce);
-        let mut ek = [0u8; 32];
-        hkdf.expand(&ek_info, &mut ek)
-            .map_err(|e| PasetoError::CryptoError(format!("HKDF expand failed: {}", e)))?;
-
-        // Derive authentication key using HKDF-SHA384
-        let mut ak_info = Vec::new();
-        ak_info.extend_from_slice(b"paseto-auth-key-for-aead");
-        ak_info.extend_from_slice(&nonce);
-        let mut ak = [0u8; 32];
-        hkdf.expand(&ak_info, &mut ak)
-            .map_err(|e| PasetoError::CryptoError(format!("HKDF expand failed: {}", e)))?;
-
-        // Encrypt payload using AES-256-CTR
-        // Use first 16 bytes of nonce as IV
-        let iv: [u8; 16] = nonce[..16].try_into().unwrap();
-        let mut cipher = Ctr128BE::<Aes256>::new((&ek).into(), (&iv).into());
-        let mut ciphertext = payload.to_vec();
-        cipher.apply_keystream(&mut ciphertext);
-
-        // Build PAE for authentication
-        let header = b"v3.local.";
-        let footer_bytes = footer.unwrap_or(b"");
-        let implicit_bytes = implicit_assertion.unwrap_or(b"");
-        let pae_pieces: Vec<&[u8]> =
-            vec![header, &nonce, &ciphertext, footer_bytes, implicit_bytes];
-        let pae = Pae::encode(&pae_pieces);
-
-        // Compute HMAC-SHA384 tag
-        let mut mac = <Hmac<Sha384> as KeyInit>::new_from_slice(&ak)
-            .map_err(|e| PasetoError::CryptoError(format!("HMAC init failed: {}", e)))?;
-        mac.update(&pae);
-        let tag = mac.finalize().into_bytes();
-
-        // Concatenate nonce || ciphertext || tag (48 bytes)
-        let mut token_bytes = Vec::with_capacity(32 + ciphertext.len() + 48);
-        token_bytes.extend_from_slice(&nonce);
-        token_bytes.extend_from_slice(&ciphertext);
-        token_bytes.extend_from_slice(&tag);
-
-        // Encode as base64url
-        let encoded_payload = URL_SAFE_NO_PAD.encode(&token_bytes);
-
-        // Build final token string
-        let mut token = format!("v3.local.{}", encoded_payload);
-        if let Some(f) = footer
-            && !f.is_empty()
-        {
-            let encoded_footer = URL_SAFE_NO_PAD.encode(f);
-            token.push('.');
-            token.push_str(&encoded_footer);
-        }
-
-        Ok(token)
+        Self::v3_local_seal(
+            key,
+            payload,
+            footer.unwrap_or_default(),
+            implicit_assertion.unwrap_or_default(),
+            &nonce,
+        )
     }
 
     /// Generate a v3.local token with a fixed nonce (test-only)
@@ -596,74 +416,47 @@ impl TokenGenerator {
         implicit_assertion: Option<&[u8]>,
         nonce: &[u8; 32],
     ) -> Result<String, PasetoError> {
-        // Validate key length
-        if key.len() != 32 {
-            return Err(PasetoError::InvalidKeyLength {
-                expected: 32,
-                actual: key.len(),
-            });
-        }
+        Self::v3_local_seal(
+            key,
+            payload,
+            footer.unwrap_or_default(),
+            implicit_assertion.unwrap_or_default(),
+            nonce,
+        )
+    }
 
-        // Use provided nonce instead of generating random one
-        // (This is the only difference from v3_local_encrypt)
+    /// Encrypt and authenticate a v3.local token with the given nonce.
+    fn v3_local_seal(
+        key: &[u8],
+        payload: &[u8],
+        footer: &[u8],
+        implicit_assertion: &[u8],
+        nonce: &[u8; 32],
+    ) -> Result<String, PasetoError> {
+        let keys = V3LocalKeys::derive(key, nonce)?;
 
-        // Derive encryption key using HKDF-SHA384
-        let hkdf = Hkdf::<Sha384>::new(None, key);
-        let mut ek_info = Vec::new();
-        ek_info.extend_from_slice(b"paseto-encryption-key");
-        ek_info.extend_from_slice(nonce);
-        let mut ek = [0u8; 32];
-        hkdf.expand(&ek_info, &mut ek)
-            .map_err(|e| PasetoError::CryptoError(format!("HKDF expand failed: {}", e)))?;
-
-        // Derive authentication key using HKDF-SHA384
-        let mut ak_info = Vec::new();
-        ak_info.extend_from_slice(b"paseto-auth-key-for-aead");
-        ak_info.extend_from_slice(nonce);
-        let mut ak = [0u8; 32];
-        hkdf.expand(&ak_info, &mut ak)
-            .map_err(|e| PasetoError::CryptoError(format!("HKDF expand failed: {}", e)))?;
-
-        // Encrypt payload using AES-256-CTR
-        // Use first 16 bytes of nonce as IV
-        let iv: [u8; 16] = nonce[..16].try_into().unwrap();
-        let mut cipher = Ctr128BE::<Aes256>::new((&ek).into(), (&iv).into());
         let mut ciphertext = payload.to_vec();
+        let mut cipher = Ctr128BE::<Aes256>::new((&keys.ek).into(), (&keys.n2).into());
         cipher.apply_keystream(&mut ciphertext);
 
-        // Build PAE for authentication
-        let header = b"v3.local.";
-        let footer_bytes = footer.unwrap_or(b"");
-        let implicit_bytes = implicit_assertion.unwrap_or(b"");
-        let pae_pieces: Vec<&[u8]> = vec![header, nonce, &ciphertext, footer_bytes, implicit_bytes];
-        let pae = Pae::encode(&pae_pieces);
+        let tag = keys.tag(nonce, &ciphertext, footer, implicit_assertion)?;
 
-        // Compute HMAC-SHA384 tag
-        let mut mac = <Hmac<Sha384> as KeyInit>::new_from_slice(&ak)
-            .map_err(|e| PasetoError::CryptoError(format!("HMAC init failed: {}", e)))?;
-        mac.update(&pae);
-        let tag = mac.finalize().into_bytes();
-
-        // Concatenate nonce || ciphertext || tag (48 bytes)
         let mut token_bytes = Vec::with_capacity(32 + ciphertext.len() + 48);
         token_bytes.extend_from_slice(nonce);
         token_bytes.extend_from_slice(&ciphertext);
         token_bytes.extend_from_slice(&tag);
 
-        // Encode as base64url
-        let encoded_payload = URL_SAFE_NO_PAD.encode(&token_bytes);
+        Ok(Self::assemble("v3.local.", &token_bytes, footer))
+    }
 
-        // Build final token string
-        let mut token = format!("v3.local.{}", encoded_payload);
-        if let Some(f) = footer
-            && !f.is_empty()
-        {
-            let encoded_footer = URL_SAFE_NO_PAD.encode(f);
+    /// Build `header || base64url(body) [|| "." || base64url(footer)]`.
+    pub(crate) fn assemble(header: &str, body: &[u8], footer: &[u8]) -> String {
+        let mut token = format!("{}{}", header, URL_SAFE_NO_PAD.encode(body));
+        if !footer.is_empty() {
             token.push('.');
-            token.push_str(&encoded_footer);
+            token.push_str(&URL_SAFE_NO_PAD.encode(footer));
         }
-
-        Ok(token)
+        token
     }
 
     /// Generate a v2.local token (legacy symmetric encryption)

@@ -172,11 +172,20 @@ def generate_symmetric_key() -> bytes:
     """Generate a random 32-byte symmetric key for v4.local tokens."""
     ...
 
-def generate_keypair() -> tuple[bytes, bytes]:
-    """Generate an Ed25519 keypair for v4.public tokens.
+def generate_keypair(version: str = "v4") -> tuple[bytes, bytes]:
+    """Generate a keypair for public tokens of the given version.
+
+    Args:
+        version: PASETO version - "v2", "v3", or "v4". Default: "v4"
 
     Returns:
-        tuple: (secret_key, public_key) where secret_key is 64 bytes and public_key is 32 bytes
+        tuple: (secret_key, public_key).
+            v2/v4 (Ed25519): secret_key is 64 bytes, public_key is 32 bytes.
+            v3 (ECDSA P-384): secret_key is 48 bytes, public_key is the 49-byte
+            compressed point.
+
+    Raises:
+        PasetoValidationError: If the version is not supported
     """
     ...
 
@@ -192,7 +201,8 @@ def encode(
     """Encode a PASETO token.
 
     Args:
-        key: Symmetric key (32 bytes) for local tokens or secret key (64 bytes) for public tokens
+        key: Symmetric key (32 bytes) for local tokens, or the secret key for public
+            tokens (64 bytes Ed25519 for v2/v4, 48 bytes P-384 for v3)
         payload: Dictionary, bytes, or string containing the token claims
         purpose: Either "local" or "public"
         version: PASETO version - "v2", "v3", or "v4". Default: "v4"
@@ -225,7 +235,9 @@ def decode(
 
     Args:
         token: The PASETO token string to decode
-        key: Symmetric key (32 bytes) for local tokens or public key (32 bytes) for public tokens
+        key: Symmetric key (32 bytes) for local tokens, or the public key for public
+            tokens (32 bytes Ed25519 for v2/v4, 49-byte compressed or 97-byte
+            uncompressed P-384 for v3)
         purpose: Either "local" or "public"
         version: PASETO version - "v2", "v3", or "v4". Default: "v4"
         footer: Optional expected footer (dict, bytes, or str)
@@ -242,6 +254,11 @@ def decode(
         PasetoKeyError: If the key is invalid
         PasetoCryptoError: If verification fails
         PasetoExpiredError: If the token has expired
+
+    Warns:
+        DeprecationWarning: If a v4.local token only verifies with the
+            non-standard fast-paseto 0.1.0 format. Decoding such tokens is
+            deprecated and will be removed in 1.1.0.
         PasetoNotYetValidError: If the token is not yet valid
         PasetoError: If decoding fails
     """
